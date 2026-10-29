@@ -48,9 +48,22 @@ impl DbState {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut ScreenCtx<'_>) {
+        let p = super::theme::palette(ui.ctx());
+        super::widgets::page_header(
+            ui,
+            "База данных",
+            |ui| {
+                ui.label(super::widgets::text("Просмотр таблиц Supabase", 14.0, egui::FontFamily::Proportional, p.text_secondary));
+            },
+            |_| {},
+        );
+        egui::Frame::none()
+            .inner_margin(egui::Margin { left: 32.0, right: 32.0, top: 0.0, bottom: 32.0 })
+            .show(ui, |ui| self.body(ui, ctx));
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, ctx: &mut ScreenCtx<'_>) {
         ui.horizontal(|ui| {
-            ui.heading("Просмотр таблиц");
-            ui.separator();
             egui::ComboBox::from_id_salt("db_table")
                 .selected_text(&self.table)
                 .width(180.0)
@@ -101,15 +114,10 @@ impl DbState {
         }
 
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} · строк: {}",
-                    self.loaded_table.clone().unwrap_or_else(|| self.table.clone()),
-                    self.rows.len()
-                ))
-                .small()
-                .weak(),
-            );
+            let p = super::theme::palette(ui.ctx());
+            let table = self.loaded_table.clone().unwrap_or_else(|| self.table.clone());
+            let count = format!("строк: {}", self.rows.len());
+            super::widgets::meta_row(ui, &[&table, &count], 12.0, egui::FontFamily::Proportional, p.text_secondary);
         });
         ui.add_space(4.0);
 

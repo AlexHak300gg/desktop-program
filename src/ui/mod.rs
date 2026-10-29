@@ -5,8 +5,11 @@ pub mod db_viewer;
 pub mod employees;
 pub mod incident_review;
 pub mod login;
+pub mod present;
 pub mod sensors;
-pub mod task_manager;
+pub mod settings;
+pub mod theme;
+pub mod widgets;
 
 use chrono::{DateTime, Utc};
 use eframe::egui;
@@ -16,42 +19,45 @@ use crate::api::models::{
 };
 use crate::api::{Backend, Command, RealtimeStatus, Response};
 
-/// Экраны приложения.
+use theme::{medium, palette, semibold, ThemeMode};
+use widgets::{text, Icon};
+
+/// Экраны приложения (пункты сайдбара из макета).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
-    Sensors,
     Incidents,
-    Tasks,
     Employees,
+    Sensors,
     DbViewer,
+    Settings,
 }
 
 impl Screen {
     pub const ALL: [Screen; 5] = [
-        Screen::Sensors,
         Screen::Incidents,
-        Screen::Tasks,
         Screen::Employees,
+        Screen::Sensors,
         Screen::DbViewer,
+        Screen::Settings,
     ];
 
     pub fn title(&self) -> &'static str {
         match self {
-            Screen::Sensors => "Датчики",
             Screen::Incidents => "Инциденты",
-            Screen::Tasks => "Задачи",
             Screen::Employees => "Сотрудники",
-            Screen::DbViewer => "Таблицы БД",
+            Screen::Sensors => "Датчики",
+            Screen::DbViewer => "База данных",
+            Screen::Settings => "Настройки",
         }
     }
 
-    pub fn icon(&self) -> &'static str {
+    pub fn icon(&self) -> Icon {
         match self {
-            Screen::Sensors => "⌁",
-            Screen::Incidents => "⚠",
-            Screen::Tasks => "☑",
-            Screen::Employees => "👤",
-            Screen::DbViewer => "▦",
+            Screen::Incidents => Icon::Alert,
+            Screen::Employees => Icon::Users,
+            Screen::Sensors => Icon::Radio,
+            Screen::DbViewer => Icon::Database,
+            Screen::Settings => Icon::Settings,
         }
     }
 
@@ -133,8 +139,9 @@ pub struct App {
     employees: employees::EmployeesState,
     sensors_ui: sensors::SensorsState,
     incidents_ui: incident_review::IncidentsState,
-    tasks_ui: task_manager::TasksState,
     db_ui: db_viewer::DbState,
+    settings_ui: settings::SettingsState,
+    theme_mode: ThemeMode,
 
     log: Vec<LogEntry>,
     refresh_in_flight: bool,
@@ -146,11 +153,18 @@ impl App {
         backend: Backend,
         startup_error: Option<String>,
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        theme::install(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let theme_mode = cc
+            .storage
+            .and_then(|s| s.get_string(THEME_KEY))
+            .map(|k| ThemeMode::from_key(&k))
+            .unwrap_or(ThemeMode::System);
+        theme_mode.apply(&cc.egui_ctx);
         let mut app = Self {
             backend,
             session: None,
-            screen: Screen::Sensors,
+            screen: Screen::Incidents,
             startup_error,
             cells: Vec::new(),
             profiles: Vec::new(),
@@ -163,8 +177,9 @@ impl App {
             employees: employees::EmployeesState::default(),
             sensors_ui: sensors::SensorsState::default(),
             incidents_ui: incident_review::IncidentsState::default(),
-            tasks_ui: task_manager::TasksState::default(),
             db_ui: db_viewer::DbState::default(),
+            settings_ui: settings::SettingsState::default(),
+            theme_mode,
             log: Vec::new(),
             refresh_in_flight: false,
         };
@@ -207,7 +222,7 @@ impl App {
                     session.role.as_deref().unwrap_or("—")
                 ));
                 self.session = Some(session);
-                self.screen = Screen::Sensors;
+                self.screen = Screen::Incidents;
                 self.load_all();
                 if let Some(token) = self.session.as_ref().map(|s| s.access_token.clone()) {
                     self.backend.send(Command::StartRealtime { token });
@@ -302,7 +317,6 @@ impl App {
             }
             Response::Incidents(result) => {
                 self.incidents_ui.loading = false;
-                self.tasks_ui.loading = false;
                 match result {
                     Ok(incidents) => {
                         self.info(format!("Инцидентов загружено: {}", incidents.len()));
@@ -327,7 +341,7 @@ impl App {
             }
             Response::IncidentUpdated(result) => {
                 self.incidents_ui.busy = false;
-                self.tasks_ui.busy = false;
+                self.employees.busy = false;
                 match result {
                     Ok(incident) => {
                         self.info(format!(
@@ -424,7 +438,6 @@ impl App {
         self.employees.loading = true;
         self.sensors_ui.loading = true;
         self.incidents_ui.loading = true;
-        self.tasks_ui.loading = true;
         self.backend.send(Command::LoadProfiles { token: token.clone() });
         self.backend.send(Command::LoadCells { token: token.clone() });
         self.backend.send(Command::LoadSensors { token: token.clone() });
@@ -465,7 +478,13 @@ impl App {
     }
 }
 
+const THEME_KEY: &str = "theme_mode";
+
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(THEME_KEY, self.theme_mode.key().to_string());
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump(ctx);
         self.refresh_if_needed();
@@ -479,11 +498,9 @@ impl eframe::App for App {
         let busy = self.employees.loading
             || self.sensors_ui.loading
             || self.incidents_ui.loading
-            || self.tasks_ui.loading
             || self.db_ui.loading
             || self.employees.busy
             || self.incidents_ui.busy
-            || self.tasks_ui.busy
             || self.refresh_in_flight
             || self.login.busy
             || self.realtime == RealtimeStatus::Connecting
@@ -515,112 +532,129 @@ impl App {
         });
     }
 
-    /// Верхняя панель, навигация, журнал и активный экран.
+    /// Сайдбар из макета и активный экран.
     fn shell(&mut self, ctx: &egui::Context) {
         let Some(session) = self.session.clone() else {
             return;
         };
-
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("Птицефабрика · мониторинг");
-                ui.separator();
-                ui.label(egui::RichText::new(session.display_name()).strong());
-                if let Some(role) = &session.role {
-                    ui.label(egui::RichText::new(role_label(role)).small().weak());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (color, text) = realtime_badge(&self.realtime);
-                    ui.colored_label(color, text);
-                    ui.separator();
-                    if ui.button("Выйти").clicked() {
-                        self.sign_out();
-                    }
-                });
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::TopBottomPanel::bottom("log_panel").resizable(true).default_height(120.0).show(ctx, |ui| {
-            self.log_panel(ui);
-        });
+        let p = palette(ctx);
 
         egui::SidePanel::left("nav")
             .resizable(false)
-            .default_width(170.0)
+            .exact_width(240.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0f32, p.border))
+                    .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 24.0, bottom: 20.0 }),
+            )
+            .show(ctx, |ui| self.sidebar(ui, &session));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(p.background))
             .show(ctx, |ui| {
-                ui.add_space(8.0);
-                let admin = session.is_admin();
-                let mut goto = None;
-                for screen in Screen::ALL {
-                    if screen.admin_only() && !admin {
-                        continue;
-                    }
-                    let selected = self.screen == screen;
-                    let label = format!("{}  {}", screen.icon(), screen.title());
-                    if ui.selectable_label(selected, label).clicked() {
-                        goto = Some(screen);
+                let mut screen_ctx = ScreenCtx {
+                    backend: &self.backend,
+                    session: &session,
+                    data: AppData {
+                        cells: &self.cells,
+                        profiles: &self.profiles,
+                        sensors: &self.sensors,
+                        incidents: &self.incidents,
+                        readings: &self.readings,
+                        readings_loaded: &self.readings_loaded,
+                        realtime: &self.realtime,
+                    },
+                };
+                match self.screen {
+                    Screen::Incidents => self.incidents_ui.ui(ui, &mut screen_ctx),
+                    Screen::Employees => self.employees.ui(ui, &mut screen_ctx),
+                    Screen::Sensors => self.sensors_ui.ui(ui, &mut screen_ctx),
+                    Screen::DbViewer => self.db_ui.ui(ui, &mut screen_ctx),
+                    Screen::Settings => {
+                        let action = self.settings_ui.ui(ui, &mut screen_ctx, &mut self.theme_mode, &mut self.log);
+                        if action.theme_changed {
+                            self.theme_mode.apply(ui.ctx());
+                        }
+                        if action.sign_out {
+                            self.sign_out();
+                        }
                     }
                 }
-                if let Some(screen) = goto {
-                    self.screen = screen;
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Этап 3 · eframe/egui").small().weak());
+            });
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui, session: &Session) {
+        let p = palette(ui.ctx());
+
+        // Бренд
+        egui::Frame::none()
+            .inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 0.0, bottom: 20.0 })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    widgets::logo(ui, 36.0);
+                    ui.label(text("ФиксПро", 20.0, semibold(), p.text));
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let mut screen_ctx = ScreenCtx {
-                backend: &self.backend,
-                session: &session,
-                data: AppData {
-                    cells: &self.cells,
-                    profiles: &self.profiles,
-                    sensors: &self.sensors,
-                    incidents: &self.incidents,
-                    readings: &self.readings,
-                    readings_loaded: &self.readings_loaded,
-                    realtime: &self.realtime,
-                },
-            };
-            match self.screen {
-                Screen::Sensors => self.sensors_ui.ui(ui, &mut screen_ctx),
-                Screen::Incidents => self.incidents_ui.ui(ui, &mut screen_ctx),
-                Screen::Tasks => self.tasks_ui.ui(ui, &mut screen_ctx),
-                Screen::Employees => self.employees.ui(ui, &mut screen_ctx),
-                Screen::DbViewer => self.db_ui.ui(ui, &mut screen_ctx),
+        // Пункты
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let admin = session.is_admin();
+        for screen in Screen::ALL {
+            if screen.admin_only() && !admin {
+                continue;
             }
-        });
-    }
+            let active = self.screen == screen;
+            if nav_item(ui, screen.icon(), screen.title(), active).clicked() {
+                self.screen = screen;
+            }
+        }
 
-    fn log_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Журнал").strong());
-            ui.separator();
-            if ui.button("Очистить").clicked() {
-                self.log.clear();
-            }
+        // Пользователь — внизу
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            widgets::muted(p, 12.0)
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        widgets::avatar(ui, session.display_name(), 36.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add(egui::Label::new(text(session.display_name(), 14.0, medium(), p.text)).truncate());
+                            let role = session.role.as_deref().map(role_label).unwrap_or("Сотрудник");
+                            ui.label(text(role, 12.0, egui::FontFamily::Proportional, p.text_secondary));
+                        });
+                    });
+                });
         });
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for entry in &self.log {
-                    let text = format!(
-                        "{}  {}",
-                        entry.time.format("%H:%M:%S"),
-                        entry.text
-                    );
-                    match entry.level {
-                        Level::Info => ui.label(text),
-                        Level::Error => ui.colored_label(egui::Color32::from_rgb(240, 100, 100), text),
-                    };
-                }
-            });
     }
+}
+
+/// Пункт сайдбара: 40 px, скругление 8, активный — голубая плашка.
+fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, active: bool) -> egui::Response {
+    let p = palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    let bg = if active {
+        p.primary_container
+    } else if response.hovered() {
+        p.surface_muted
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, egui::Rounding::same(8.0), bg);
+    let color = if active { p.link } else { p.text_secondary };
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(12.0, 10.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.x = 12.0;
+    widgets::icon(&mut child, icon, 20.0, color);
+    let family = if active { medium() } else { egui::FontFamily::Proportional };
+    child.label(text(label, 14.0, family, color));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn upsert_profile(profiles: &mut Vec<Profile>, profile: Profile) {
