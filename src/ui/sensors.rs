@@ -9,6 +9,8 @@ use egui_plot::{GridMark, Legend, Line, Plot, PlotPoints};
 use crate::api::models::{Sensor, SensorReading};
 use crate::api::Command;
 
+use super::theme::palette;
+use super::widgets;
 use super::{realtime_badge, status_color, ScreenCtx};
 
 pub struct SensorsState {
@@ -36,41 +38,50 @@ impl SensorsState {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut ScreenCtx<'_>) {
-        ui.horizontal(|ui| {
-            ui.heading("Мониторинг датчиков");
-            ui.separator();
-            ui.label(format!("датчиков: {}", ctx.data.sensors.len()));
-            ui.separator();
-            let (color, text) = realtime_badge(ctx.data.realtime);
-            ui.colored_label(color, text);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(!self.loading, egui::Button::new("Обновить"))
-                    .clicked()
-                {
-                    self.reload(ctx);
-                }
-                ui.add(
-                    egui::Slider::new(&mut self.points, 20..=500)
-                        .text("точек")
-                        .fixed_decimals(0),
-                );
-            });
-        });
-        ui.add_space(4.0);
+        let p = palette(ui.ctx());
+        let count = format!("{} {}", ctx.data.sensors.len(), plural(ctx.data.sensors.len(), "датчик", "датчика", "датчиков"));
+        let (rt_color, rt_text) = realtime_badge(ctx.data.realtime);
+        let mut reload = false;
+        widgets::page_header(
+            ui,
+            "Датчики",
+            |ui| {
+                ui.horizontal(|ui| {
+                    widgets::meta_row(ui, &["Показания в реальном времени", &count], 14.0, egui::FontFamily::Proportional, p.text_secondary);
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.0, rt_color);
+                    resp.on_hover_text(rt_text);
+                });
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                reload = widgets::button(ui, "Обновить", widgets::ButtonKind::Outline, false, !self.loading).clicked();
+                ui.add(egui::Slider::new(&mut self.points, 20..=500).text("точек").fixed_decimals(0));
+            },
+        );
+        if reload {
+            self.reload(ctx);
+        }
 
         self.ensure_loaded(ctx);
 
-        egui::SidePanel::left("sensor_list")
-            .resizable(true)
-            .default_width(260.0)
-            .show_inside(ui, |ui| {
-                self.sensor_list(ui, ctx);
+        egui::Frame::none()
+            .inner_margin(egui::Margin { left: 32.0, right: 32.0, top: 0.0, bottom: 32.0 })
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 24.0;
+                    widgets::card(p).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+                        ui.set_width(260.0);
+                        ui.set_min_height(ui.available_height());
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| self.sensor_list(ui, ctx));
+                    });
+                    widgets::card(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(ui.available_height());
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| self.chart(ui, ctx));
+                    });
+                });
             });
-
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            self.chart(ui, ctx);
-        });
     }
 
     fn reload(&mut self, ctx: &mut ScreenCtx<'_>) {
@@ -138,12 +149,23 @@ impl SensorsState {
                     .map(|n| format!("ячейка {n}"))
                     .unwrap_or_else(|| "—".into());
                 let status = sensor.status.as_deref().unwrap_or("?");
-                let label = format!("{kind} · {cell} · {status}");
-                let row = ui.horizontal(|ui| {
-                    ui.colored_label(status_color(status), "●");
-                    ui.selectable_label(selected, label)
-                });
-                if row.inner.clicked() {
+                let p = palette(ui.ctx());
+                let row = egui::Frame::none()
+                    .fill(if selected { p.primary_container } else { egui::Color32::TRANSPARENT })
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        widgets::row(ui, 18.0, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, status_color(status));
+                            let color = if selected { p.link } else { p.text };
+                            widgets::meta_row(ui, &[kind, &cell, status], 13.0, egui::FontFamily::Proportional, color);
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if row.clicked() {
                     self.selected = Some(sensor.id.clone());
                 }
             }
@@ -184,17 +206,18 @@ impl SensorsState {
 
         // шапка со статистикой
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(kind.clone()).strong());
-            if let Some(number) = cell_number {
-                ui.label(format!("· ячейка {number}"));
-            }
+            let pal = palette(ui.ctx());
+            let cell_text = cell_number.map(|n| format!("ячейка {n}")).unwrap_or_default();
+            widgets::meta_row(ui, &[&kind, &cell_text], 16.0, super::theme::semibold(), pal.text);
             ui.separator();
             match visible.last() {
                 Some(last) => {
-                    ui.label(format!("сейчас: {:.2}", last[1]));
                     let min = visible.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
                     let max = visible.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
-                    ui.label(format!("min {:.2} · max {:.2}", min, max));
+                    let now = format!("сейчас: {:.2}", last[1]);
+                    let lo = format!("min {min:.2}");
+                    let hi = format!("max {max:.2}");
+                    widgets::meta_row(ui, &[&now, &lo, &hi], 14.0, egui::FontFamily::Proportional, pal.text_secondary);
                 }
                 None => {
                     ui.label(egui::RichText::new("нет данных").weak());
@@ -223,7 +246,7 @@ impl SensorsState {
             return;
         }
 
-        let name = format!("{kind}{}", cell_number.map(|n| format!(" · {n}")).unwrap_or_default());
+        let name = format!("{kind}{}", cell_number.map(|n| format!(", ячейка {n}")).unwrap_or_default());
         Plot::new(format!("chart_{sensor_id}"))
             .height(ui.available_height().max(200.0) - 8.0)
             .legend(Legend::default())
@@ -243,4 +266,13 @@ fn format_time(seconds: f64) -> String {
     chrono::DateTime::from_timestamp(seconds as i64, 0)
         .map(|t| t.format("%H:%M:%S").to_string())
         .unwrap_or_default()
+}
+
+fn plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    match (n % 10, n % 100) {
+        (_, 11..=14) => many,
+        (1, _) => one,
+        (2..=4, _) => few,
+        _ => many,
+    }
 }
