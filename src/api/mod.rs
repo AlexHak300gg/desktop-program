@@ -9,6 +9,7 @@ mod live_tests;
 pub mod models;
 pub mod realtime;
 pub mod rest;
+mod vision;
 
 use std::time::Duration;
 
@@ -57,6 +58,14 @@ pub enum Command {
         id: String,
         patch: Value,
     },
+    CreateIncident {
+        token: String,
+        cell_id: String,
+        description: String,
+        incident_type: String,
+        latitude: Option<f64>,
+        longitude: Option<f64>,
+    },
     LoadTable {
         token: String,
         table: String,
@@ -89,6 +98,7 @@ pub enum Response {
         rows: Result<Vec<SensorReading>>,
     },
     IncidentUpdated(Result<Incident>),
+    IncidentCreated(Result<Incident>),
     TableRows {
         table: String,
         rows: Result<Vec<Value>>,
@@ -96,6 +106,7 @@ pub enum Response {
 
     RealtimeStatus(RealtimeStatus),
     RealtimeChange(DbChange),
+    VisionStatus { message: String, error: bool },
 }
 
 /// Состояние WebSocket-подписки на Realtime.
@@ -174,6 +185,7 @@ async fn runtime_loop(
         .build()
         .unwrap_or_default();
     let rest = RestClient::new(cfg.clone(), client.clone());
+    let _vision = vision::start(&cfg, &client, &res_tx);
     let mut realtime: Option<realtime::RealtimeTask> = None;
 
     while let Some(cmd) = cmd_rx.recv().await {
@@ -281,6 +293,27 @@ async fn runtime_loop(
                 let rest = rest.clone();
                 spawn(&res_tx, Response::IncidentUpdated, async move {
                     rest.update_incident(&token, &id, &patch).await
+                });
+            }
+            Command::CreateIncident {
+                token,
+                cell_id,
+                description,
+                incident_type,
+                latitude,
+                longitude,
+            } => {
+                let rest = rest.clone();
+                spawn(&res_tx, Response::IncidentCreated, async move {
+                    rest.create_incident(
+                        &token,
+                        &cell_id,
+                        &description,
+                        &incident_type,
+                        latitude,
+                        longitude,
+                    )
+                    .await
                 });
             }
             Command::LoadTable { token, table, limit } => {

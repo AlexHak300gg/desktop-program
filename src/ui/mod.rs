@@ -3,6 +3,7 @@
 
 pub mod db_viewer;
 pub mod employees;
+pub mod incident_create;
 pub mod incident_review;
 pub mod login;
 pub mod present;
@@ -26,6 +27,7 @@ use widgets::{text, Icon};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Incidents,
+    CreateIncident,
     Employees,
     Sensors,
     DbViewer,
@@ -33,8 +35,9 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 5] = [
+    pub const ALL: [Screen; 6] = [
         Screen::Incidents,
+        Screen::CreateIncident,
         Screen::Employees,
         Screen::Sensors,
         Screen::DbViewer,
@@ -44,6 +47,7 @@ impl Screen {
     pub fn title(&self) -> &'static str {
         match self {
             Screen::Incidents => "Инциденты",
+            Screen::CreateIncident => "Создать инцидент",
             Screen::Employees => "Сотрудники",
             Screen::Sensors => "Датчики",
             Screen::DbViewer => "База данных",
@@ -54,6 +58,7 @@ impl Screen {
     pub fn icon(&self) -> Icon {
         match self {
             Screen::Incidents => Icon::Alert,
+            Screen::CreateIncident => Icon::Image,
             Screen::Employees => Icon::Users,
             Screen::Sensors => Icon::Radio,
             Screen::DbViewer => Icon::Database,
@@ -64,6 +69,11 @@ impl Screen {
     /// Экран «Сотрудники» доступен только администратору (ТЗ, Этап 3).
     pub fn admin_only(&self) -> bool {
         matches!(self, Screen::Employees)
+    }
+
+    /// Экран создания инцидента доступен операторам и админам (не только просмотр).
+    pub fn incident_create_allowed(&self) -> bool {
+        matches!(self, Screen::CreateIncident)
     }
 }
 
@@ -139,12 +149,14 @@ pub struct App {
     employees: employees::EmployeesState,
     sensors_ui: sensors::SensorsState,
     incidents_ui: incident_review::IncidentsState,
+    incident_create_ui: incident_create::IncidentCreateState,
     db_ui: db_viewer::DbState,
     settings_ui: settings::SettingsState,
     theme_mode: ThemeMode,
 
     log: Vec<LogEntry>,
     refresh_in_flight: bool,
+    next_repair_queue_refresh: std::time::Instant,
 }
 
 impl App {
@@ -177,11 +189,13 @@ impl App {
             employees: employees::EmployeesState::default(),
             sensors_ui: sensors::SensorsState::default(),
             incidents_ui: incident_review::IncidentsState::default(),
+            incident_create_ui: incident_create::IncidentCreateState::default(),
             db_ui: db_viewer::DbState::default(),
             settings_ui: settings::SettingsState::default(),
             theme_mode,
             log: Vec::new(),
             refresh_in_flight: false,
+            next_repair_queue_refresh: std::time::Instant::now(),
         };
         if let Some(err) = app.startup_error.clone() {
             app.log.push(LogEntry::new(Level::Error, err));
@@ -359,6 +373,31 @@ impl App {
                     Err(err) => self.error(format!("Обновление инцидента: {}", err.short())),
                 }
             }
+            Response::IncidentCreated(result) => {
+                if !self.incident_create_ui.busy {
+                    return;
+                }
+                self.incident_create_ui.busy = false;
+                match result {
+                    Ok(incident) => {
+                        self.info(format!(
+                            "Инцидент создан: {} (ячейка {})",
+                            short_id(&incident.id),
+                            short_id(&incident.cell_id)
+                        ));
+                        upsert_incident(&mut self.incidents, incident);
+                        self.incident_create_ui = Default::default();
+                        if self.screen == Screen::CreateIncident {
+                            self.screen = Screen::Incidents;
+                        }
+                    }
+                    Err(err) => {
+                        let message = format!("Создание инцидента: {}", err.short());
+                        self.incident_create_ui.error = Some(message.clone());
+                        self.error(message);
+                    }
+                }
+            }
             Response::TableRows { table, rows } => {
                 self.db_ui.loading = false;
                 match rows {
@@ -378,9 +417,21 @@ impl App {
                 self.realtime = status;
                 if previous != self.realtime {
                     self.info(self.realtime.label().to_string());
+                    if self.realtime == RealtimeStatus::Subscribed {
+                        if let Some(session) = &self.session {
+                            self.backend.send(Command::LoadIncidents { token: session.access_token.clone() });
+                        }
+                    }
                 }
             }
             Response::RealtimeChange(change) => self.apply_change(change),
+            Response::VisionStatus { message, error } => {
+                if error {
+                    self.error(message);
+                } else {
+                    self.info(message);
+                }
+            }
         }
     }
 
@@ -453,6 +504,7 @@ impl App {
         self.profiles.clear();
         self.sensors.clear();
         self.incidents.clear();
+        self.incident_create_ui = Default::default();
         self.readings.clear();
         self.readings_loaded.clear();
         self.info("Выход из системы");
@@ -505,7 +557,16 @@ impl eframe::App for App {
             || self.login.busy
             || self.realtime == RealtimeStatus::Connecting
             || matches!(self.realtime, RealtimeStatus::Reconnecting(_));
-        if busy || self.realtime == RealtimeStatus::Subscribed {
+        let repairman = self.session.as_ref().filter(|s| s.role.as_deref() == Some("operator"));
+        if let Some(session) = repairman {
+            let now = std::time::Instant::now();
+            if now >= self.next_repair_queue_refresh {
+                self.backend.send(Command::LoadIncidents { token: session.access_token.clone() });
+                self.next_repair_queue_refresh = now + std::time::Duration::from_secs(10);
+            }
+            ctx.request_repaint_after(self.next_repair_queue_refresh.saturating_duration_since(now));
+        }
+        if busy || self.incident_create_ui.busy || self.realtime == RealtimeStatus::Subscribed {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
     }
@@ -568,6 +629,11 @@ impl App {
                 };
                 match self.screen {
                     Screen::Incidents => self.incidents_ui.ui(ui, &mut screen_ctx),
+                    Screen::CreateIncident => {
+                        if self.incident_create_ui.ui(ui, &mut screen_ctx) {
+                            self.screen = Screen::Incidents;
+                        }
+                    }
                     Screen::Employees => self.employees.ui(ui, &mut screen_ctx),
                     Screen::Sensors => self.sensors_ui.ui(ui, &mut screen_ctx),
                     Screen::DbViewer => self.db_ui.ui(ui, &mut screen_ctx),
@@ -601,8 +667,12 @@ impl App {
         // Пункты
         ui.spacing_mut().item_spacing.y = 4.0;
         let admin = session.is_admin();
+        let is_operator = session.role.as_deref() == Some("inspector") || admin;
         for screen in Screen::ALL {
             if screen.admin_only() && !admin {
+                continue;
+            }
+            if screen.incident_create_allowed() && !is_operator {
                 continue;
             }
             let active = self.screen == screen;
@@ -675,8 +745,8 @@ fn upsert_incident(incidents: &mut Vec<Incident>, incident: Incident) {
 pub fn role_label(role: &str) -> &'static str {
     match role {
         "admin" => "Администратор",
-        "operator" => "Оператор",
-        "inspector" => "Инспектор",
+        "operator" => "Ремонтник",
+        "inspector" => "Оператор",
         _ => "Сотрудник",
     }
 }

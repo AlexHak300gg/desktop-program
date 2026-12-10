@@ -11,6 +11,9 @@ pub struct Config {
     pub supabase_url: String,
     pub supabase_anon_key: String,
     pub supabase_service_role_key: Option<String>,
+    /// Учётные данные администратора для быстрого входа в десктопное приложение.
+    pub admin_email: Option<String>,
+    pub admin_password: Option<String>,
 }
 
 impl Config {
@@ -24,11 +27,15 @@ impl Config {
         let supabase_service_role_key = env::var("SUPABASE_SERVICE_ROLE_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty());
+        let admin_email = env::var("ADMIN_EMAIL").ok().filter(|v| !v.trim().is_empty());
+        let admin_password = env::var("ADMIN_PASSWORD").ok().filter(|v| !v.trim().is_empty());
 
         Ok(Config {
             supabase_url,
             supabase_anon_key,
             supabase_service_role_key,
+            admin_email,
+            admin_password,
         })
     }
 
@@ -78,6 +85,8 @@ impl Config {
             supabase_url: "http://127.0.0.1:54321".to_string(),
             supabase_anon_key: String::new(),
             supabase_service_role_key: None,
+            admin_email: None,
+            admin_password: None,
         }
     }
 }

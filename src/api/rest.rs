@@ -217,6 +217,38 @@ impl RestClient {
 
     // ---------------- инциденты ----------------
 
+    /// Создание инцидента: оператор подаёт заявку от своего имени.
+    pub async fn create_incident(
+        &self,
+        token: &str,
+        cell_id: &str,
+        description: &str,
+        incident_type: &str,
+        latitude: Option<f64>,
+        longitude: Option<f64>,
+    ) -> Result<Incident> {
+        let url = self.cfg.table_url("incidents");
+        let mut body = serde_json::Map::new();
+        body.insert("cell_id".into(), Value::String(cell_id.to_string()));
+        body.insert("description".into(), Value::String(description.to_string()));
+        body.insert("incident_type".into(), Value::String(incident_type.to_string()));
+        if let Some(lat) = latitude {
+            body.insert("latitude".into(), Value::from(lat));
+        }
+        if let Some(lon) = longitude {
+            body.insert("longitude".into(), Value::from(lon));
+        }
+        let req = self
+            .client
+            .post(&url)
+            .header(PREFER, "return=representation")
+            .json(&Value::Object(body));
+        let rows: Vec<Incident> = self.send_json(req, token).await?;
+        rows.into_iter()
+            .next()
+            .ok_or_else(|| AppError::Api("Инцидент не создан".into()))
+    }
+
     /// Обновление инцидента: `{"status": "...", "assigned_to": null | "<uuid>"}`.
     pub async fn update_incident(
         &self,

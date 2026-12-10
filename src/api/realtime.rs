@@ -234,9 +234,6 @@ fn handle_frame(text: &str, tx: &std::sync::mpsc::Sender<Response>) -> Result<()
             let status = msg.payload.get("status").and_then(Value::as_str).unwrap_or("");
             if msg.topic == TOPIC && msg.join_ref.is_some() {
                 match status {
-                    "ok" => {
-                        let _ = tx.send(Response::RealtimeStatus(RealtimeStatus::Subscribed));
-                    }
                     "error" | "timeout" => {
                         let detail = msg
                             .payload
@@ -247,6 +244,18 @@ fn handle_frame(text: &str, tx: &std::sync::mpsc::Sender<Response>) -> Result<()
                     }
                     _ => {}
                 }
+            }
+        }
+        "system" if msg.topic == TOPIC && msg.payload["extension"] == "postgres_changes" => {
+            match msg.payload["status"].as_str() {
+                Some("ok") => {
+                    let _ = tx.send(Response::RealtimeStatus(RealtimeStatus::Subscribed));
+                }
+                Some("error") => {
+                    let detail = msg.payload["message"].as_str().unwrap_or("подписка отклонена");
+                    return Err(AppError::Ws(detail.to_string()));
+                }
+                _ => {}
             }
         }
         "postgres_changes" => {

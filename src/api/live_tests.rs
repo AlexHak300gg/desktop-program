@@ -14,7 +14,6 @@ use super::models::Session;
 use super::rest::RestClient;
 use super::{auth, realtime, Backend, Command, Config, RealtimeStatus, Response};
 
-const EMAIL: &str = "desktop_live@test.local";
 const PASSWORD: &str = "LiveTest123!";
 
 struct Stack {
@@ -69,21 +68,14 @@ async fn health(stack: &Stack) {
 /// Обеспечивает наличие тестового администратора и возвращает его сессию.
 async fn ensure_admin(stack: &Stack) -> Session {
     let rest = RestClient::new(stack.cfg.clone(), stack.client.clone());
-    if let Ok(session) = auth::sign_in(&stack.cfg, &stack.client, &rest, EMAIL, PASSWORD).await {
-        assert!(
-            session.is_admin(),
-            "тестовый пользователь не админ: {:?}",
-            session.role
-        );
-        return session;
-    }
+    let email = format!("desktop-live-{}@example.com", chrono::Utc::now().timestamp_micros());
 
     stack
         .svc(
             reqwest::Method::POST,
             "/auth/v1/admin/users",
             Some(json!({
-                "email": EMAIL,
+                "email": email,
                 "password": PASSWORD,
                 "email_confirm": true,
                 "app_metadata": { "role": "admin" },
@@ -92,9 +84,45 @@ async fn ensure_admin(stack: &Stack) -> Session {
         )
         .await;
 
-    auth::sign_in(&stack.cfg, &stack.client, &rest, EMAIL, PASSWORD)
+    let session = auth::sign_in(&stack.cfg, &stack.client, &rest, &email, PASSWORD)
         .await
-        .expect("созданный тестовый пользователь должен входить")
+        .expect("созданный тестовый пользователь должен входить");
+    assert!(session.is_admin(), "тестовый пользователь не админ: {:?}", session.role);
+    session
+}
+
+async fn verify_vision(stack: &Stack, backend: &Backend, session: &Session, cell_id: &str) {
+    let attachment = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=300x240", "-frames:v", "1", "-f", "mjpeg", "pipe:1"])
+        .output().expect("FFmpeg для тестового снимка");
+    assert!(attachment.status.success());
+    let path = format!("{}/staging/vision-live.jpg", session.user_id);
+    stack.client.post(format!("{}/storage/v1/object/media/{path}", stack.cfg.base()))
+        .header("apikey", &stack.cfg.supabase_anon_key).bearer_auth(&session.access_token)
+        .header("Content-Type", "image/jpeg").body(attachment.stdout)
+        .send().await.unwrap().error_for_status().expect("загрузить тестовый кадр");
+    let rows = stack.svc(reqwest::Method::POST, "/rest/v1/incidents", Some(json!({
+        "cell_id": cell_id, "reporter_id": session.user_id, "description": "Vision live test", "media_url": path,
+    }))).await;
+    let id = rows[0]["id"].as_str().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(330);
+    let mut analysis = Value::Null;
+    while Instant::now() < deadline {
+        for response in backend.poll() {
+            if let Response::VisionStatus { message, error } = response {
+                if error { eprintln!("{message}"); }
+            }
+        }
+        let rows = stack.svc(reqwest::Method::GET, &format!("/rest/v1/incidents?id=eq.{id}"), None).await;
+        analysis = rows[0]["ai_analysis_json"].clone();
+        if !analysis.is_null() { break; }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    stack.svc(reqwest::Method::DELETE, "/storage/v1/object/media", Some(json!({"prefixes": [path]}))).await;
+    assert_eq!(analysis["status"], "complete", "{analysis}");
+    assert_eq!(analysis["frames"], 1);
+    eprintln!("Ollama → Supabase: {analysis}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -171,18 +199,57 @@ async fn live_auth_rest_and_realtime() {
         )
         .await;
 
-    // инцидент от имени админа (reporter_id = session.user_id)
-    stack
-        .svc(
-            reqwest::Method::POST,
-            "/rest/v1/incidents",
-            Some(json!({
-                "cell_id": cell_id,
-                "reporter_id": session.user_id,
-                "description": "live-тест инцидента"
-            })),
+    let created = rest
+        .create_incident(
+            &session.access_token,
+            &cell_id,
+            "live-тест инцидента",
+            "equipment_failure",
+            Some(55.75),
+            Some(37.62),
         )
-        .await;
+        .await
+        .expect("десктоп создаёт инцидент");
+    assert_eq!(created.reporter_id.as_deref(), Some(session.user_id.as_str()));
+    assert_eq!(created.status.as_deref(), Some("pending"));
+
+    if std::env::var_os("T1_CHECK_WEB_LAB").is_some() {
+        let output = std::process::Command::new("node")
+            .current_dir("../WEB_LAB")
+            .env("T1_TEST_ACCESS_TOKEN", &session.access_token)
+            .env("T1_TEST_REFRESH_TOKEN", &session.refresh_token)
+            .env("T1_TEST_USER", &session.user_id)
+            .env("T1_TEST_CELL", &cell_id)
+            .env("T1_TEST_INCIDENT", &created.id)
+            .args(["--input-type=module", "-e", r#"
+                import assert from 'node:assert/strict'
+                import { createServer } from 'vite'
+                const vite = await createServer({ server: { middlewareMode: true, ws: false }, appType: 'custom' })
+                try {
+                    const { supabase } = await vite.ssrLoadModule('/src/lib/supabase.ts')
+                    const { createIncident, fetchRecentIncidents } = await vite.ssrLoadModule('/src/lib/api.ts')
+                    const { error } = await supabase.auth.setSession({ access_token: process.env.T1_TEST_ACCESS_TOKEN, refresh_token: process.env.T1_TEST_REFRESH_TOKEN })
+                    if (error) throw error
+                    const rows = await fetchRecentIncidents(supabase, 100)
+                    assert(rows.some(row => row.id === process.env.T1_TEST_INCIDENT))
+                    const created = await createIncident(supabase, {
+                        cell_id: process.env.T1_TEST_CELL, reporter_id: process.env.T1_TEST_USER,
+                        description: 'Web Lab → Desktop integration',
+                    })
+                    console.log(created.id)
+                    await supabase.auth.stopAutoRefresh()
+                } finally {
+                    await vite.close()
+                }
+            "#])
+            .output().expect("Node.js для проверки Web Lab");
+        assert!(output.status.success(), "Web Lab: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let web_incident_id = stdout.lines().last().expect("ID веб-заявки");
+        let rows = rest.list_incidents(&session.access_token).await.expect("список заявок на ПК");
+        assert!(rows.iter().any(|row| row.id == web_incident_id));
+        eprintln!("Web Lab ↔ Desktop: обе заявки видны");
+    }
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut reading_seen = false;
@@ -201,7 +268,7 @@ async fn live_auth_rest_and_realtime() {
                         assert!(change.is_insert());
                         assert_eq!(record.expect("record")["sensor_id"], sensor_id);
                     }
-                    "incidents" => {
+                    "incidents" if record.as_ref().is_some_and(|row| row["id"] == created.id) => {
                         incident_seen = true;
                         assert_eq!(
                             record.expect("record")["description"],
@@ -243,6 +310,9 @@ async fn live_auth_rest_and_realtime() {
     }
     assert!(loaded, "Backend не вернул ответ на LoadSensors");
     backend.send(Command::StopRealtime);
+    if std::env::var_os("T1_CHECK_VISION").is_some() {
+        verify_vision(&stack, &backend, &session, &cell_id).await;
+    }
 
     // --- уборка: каскадно удаляет ячейку, датчик и показания --------------
     stack
@@ -252,4 +322,5 @@ async fn live_auth_rest_and_realtime() {
             None,
         )
         .await;
+    stack.svc(reqwest::Method::DELETE, &format!("/auth/v1/admin/users/{}", session.user_id), None).await;
 }

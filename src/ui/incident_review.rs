@@ -180,7 +180,9 @@ impl IncidentsState {
                 });
             });
 
-            snapshot(ui, &incident, ai, confidence);
+            if present::ai_bbox(ai).is_some() {
+                snapshot(ui, &incident, ai, confidence);
+            }
 
             // Параметры
             ui.columns(4, |cols| {
@@ -206,19 +208,35 @@ impl IncidentsState {
                     ui.label(text(time, 14.0, medium(), p.text));
                 });
                 widgets::param(&mut cols[3], "Результат ИИ", |ui| {
-                    let value = confidence.map(|c| format!("{c:.2}")).unwrap_or_else(|| "—".into());
-                    ui.label(text(value, 14.0, medium(), p.text));
+                    if let Some((label, tone)) = vision_badge(&incident) {
+                        widgets::badge(ui, label, tone);
+                    } else {
+                        ui.label(text("Без вложения", 14.0, medium(), p.text));
+                    }
                 });
             });
 
             if let Some(desc) = incident.description.as_deref().filter(|d| !d.trim().is_empty()) {
                 ui.label(text(desc, 14.0, FontFamily::Proportional, p.text));
             }
+            if let Some(analysis) = ai {
+                if let Some(summary) = analysis["summary"].as_str() {
+                    ui.label(text(summary, 14.0, FontFamily::Proportional, p.text));
+                }
+                if let Some(hazards) = analysis["hazards"].as_array() {
+                    for hazard in hazards.iter().filter_map(serde_json::Value::as_str) {
+                        ui.label(text(format!("• {hazard}"), 14.0, FontFamily::Proportional, p.text));
+                    }
+                }
+            }
 
             // Действия
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 let open = matches!(status.as_str(), "pending" | "accepted");
+                let admin = ctx.session.is_admin();
+                let mine = incident.assigned_to.as_deref() == Some(ctx.session.user_id.as_str());
+                let repairman = ctx.session.role.as_deref() == Some("operator");
 
                 let assign_width = (ui.available_width() - 314.0).max(200.0);
                 ui.allocate_ui_with_layout(vec2(assign_width, 72.0), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -226,7 +244,7 @@ impl IncidentsState {
                     ui.label(text("Назначить исполнителя", 12.0, FontFamily::Proportional, p.text_secondary));
                     let current = incident.assigned_to.as_deref().map(|id| person_name(id, ctx.data.profiles));
                     let mut chosen: Option<String> = None;
-                    ui.add_enabled_ui(open && !self.busy, |ui| {
+                    ui.add_enabled_ui(admin && open && !self.busy, |ui| {
                         ui.spacing_mut().interact_size.y = 48.0;
                         ui.spacing_mut().button_padding = vec2(16.0, 8.0);
                         ui.visuals_mut().widgets.inactive.weak_bg_fill = p.surface;
@@ -240,7 +258,7 @@ impl IncidentsState {
                             .height(320.0)
                             .selected_text(combo_text)
                             .show_ui(ui, |ui| {
-                                for profile in ctx.data.profiles {
+                                for profile in ctx.data.profiles.iter().filter(|p| p.role.as_deref() == Some("operator")) {
                                     let name = profile
                                         .full_name
                                         .clone()
@@ -260,16 +278,21 @@ impl IncidentsState {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    let confirm_label = if status == "accepted" { "Завершить" } else { "Подтвердить" };
-                    let can_confirm = open && !self.busy;
+                    let confirm_label = if status == "accepted" { "Завершить" } else { "Принять в работу" };
+                    let can_work = repairman && (mine || (status == "pending" && incident.assigned_to.is_none()));
+                    let can_confirm = open && !self.busy && (admin || can_work);
                     if widgets::button(ui, confirm_label, ButtonKind::Primary, true, can_confirm)
                         .on_hover_text(if status == "accepted" { "accepted → resolved" } else { "pending → accepted" })
                         .clicked()
                     {
                         let next = if status == "accepted" { "resolved" } else { "accepted" };
-                        self.send_patch(ctx, &incident.id, RestClient::status_patch(next));
+                        let mut patch = RestClient::status_patch(next);
+                        if repairman && status == "pending" {
+                            patch["assigned_to"] = serde_json::json!(ctx.session.user_id);
+                        }
+                        self.send_patch(ctx, &incident.id, patch);
                     }
-                    if widgets::button(ui, "Отклонить", ButtonKind::Outline, true, open && !self.busy)
+                    if widgets::button(ui, "Отклонить", ButtonKind::Outline, true, admin && open && !self.busy)
                         .on_hover_text("Закрыть без исполнения")
                         .clicked()
                     {
@@ -343,9 +366,8 @@ fn request_card(
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (sev, tone) = present::severity(incident.incident_type.as_deref());
                         widgets::badge(ui, sev, tone);
-                        let ai = incident.ai_analysis_json.as_ref().filter(|v| !v.is_null());
-                        if let Some(c) = present::ai_confidence(ai) {
-                            widgets::badge(ui, &format!("ИИ {:.0}%", c * 100.0), Tone::Info);
+                        if let Some((label, tone)) = vision_badge(incident) {
+                            widgets::badge(ui, label, tone);
                         }
                     });
                 });
@@ -353,6 +375,22 @@ fn request_card(
         });
     let response = frame.response.interact(egui::Sense::click());
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn vision_badge(incident: &Incident) -> Option<(&'static str, Tone)> {
+    let analysis = incident.ai_analysis_json.as_ref();
+    let status = analysis.and_then(|v| v["status"].as_str());
+    let label = analysis.and_then(|v| v["label"].as_str());
+    match (status, label) {
+        (Some("error"), _) => Some(("Ошибка анализа", Tone::Danger)),
+        (Some("retry"), _) => Some(("Повтор анализа", Tone::Info)),
+        (Some("complete"), Some("danger")) => Some(("ИИ: есть признаки опасности", Tone::Danger)),
+        (Some("complete"), Some("no_visible_hazard")) => Some(("ИИ: видимых признаков нет", Tone::Info)),
+        (Some("complete"), _) => Some(("ИИ: неясно", Tone::Info)),
+        _ if analysis.is_some() => Some(("Анализ сохранён", Tone::Info)),
+        _ if incident.media_url.is_some() => Some(("Ожидает анализа", Tone::Info)),
+        _ => None,
+    }
 }
 
 /// Снимок 260 px: тёмный градиент (или фото), рамка и подпись объекта, найденного ИИ.
